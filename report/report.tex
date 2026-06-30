@@ -1,0 +1,272 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{float}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{../samples/}}
+
+\title{\textbf{Face Image Colorization with Knowledge Distillation}\\[4pt]
+\large A Lab-space classification colorizer compressed into a compact student model}
+\author{Aditya Dhull}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We build an automatic image colorizer that turns a grayscale face photograph into a
+plausible colour image, and then compress it for efficient deployment. Colorization is
+posed as \emph{per-pixel classification over a quantized colour space} in the CIE-Lab
+domain, with class rebalancing and annealed-mean decoding, following Zhang \emph{et al.}
+(2016). A large teacher network (a U-Net with an ImageNet-pretrained ResNet-34 encoder,
+$24.5$\,M parameters) is trained on the $70{,}000$-image FFHQ face dataset. The teacher is
+then distilled, via temperature-scaled soft-target matching, into a $3.6\times$ smaller
+MobileNetV2 student ($6.7$\,M parameters, $13.6$\,MB at half precision). On held-out
+validation faces the student \emph{matches and slightly exceeds} the teacher across PSNR,
+SSIM and LPIPS, demonstrating that the colorization ability transfers almost losslessly to
+a model roughly one-seventh the size. We report the full methodology, design reasoning,
+training specifications, the distillation procedure, and a quantitative and qualitative
+comparison of both models against ground truth.
+\end{abstract}
+
+\section{Introduction}
+Given a grayscale photograph, image colorization aims to hallucinate a believable colour
+version. The task is fundamentally \emph{underconstrained}: a grayscale shirt could be red,
+blue or green, so the original colours are not uniquely recoverable. The objective is
+therefore not to reproduce the exact ground-truth colours, but to produce a \emph{plausible}
+colorization that a human observer finds convincing.
+
+This report has two goals. First, to build a high-quality colorizer specialised to
+\textbf{human faces} --- a domain with real practical value (restoration of old/historical
+photographs) and a strict requirement that skin tones be rendered naturally and without
+bias across ethnicities. Second, to apply \textbf{knowledge distillation} to compress the
+trained model into a compact, deployable network while preserving quality, and to quantify
+the trade-off.
+
+\section{Background and design reasoning}
+\subsection{Why the Lab colour space}
+We operate in the CIE-Lab colour space, which separates an image into a lightness channel
+$L\in[0,100]$ and two chroma channels $a,b$. The grayscale image \emph{is} the $L$ channel.
+The model therefore receives $L$ and must predict only $(a,b)$ --- two channels instead of
+three. Crucially, all of the image's \emph{structure and sharpness} live in $L$, which is
+given; the network only has to infer \emph{colour}, which is low-frequency and smooth. At
+inference we recombine the predicted $(a,b)$ with the original full-resolution $L$, so the
+output is sharp regardless of the resolution at which colour was predicted.
+
+\subsection{Why classification, not regression}
+A natural objective is to regress $(a,b)$ directly under an $L_2$ loss,
+\begin{equation}
+\mathcal{L}_2(\widehat{Y},Y)=\tfrac{1}{2}\sum_{h,w}\lVert \widehat{Y}_{h,w}-Y_{h,w}\rVert_2^2 .
+\end{equation}
+However, when several colours are plausible for a region, the $L_2$-optimal prediction is
+their \emph{mean}, and the mean of vivid, conflicting colours is a desaturated grey-brown.
+Regression colorizers are consequently dull and sepia-toned. For faces this failure mode is
+especially harmful: the ``safe'' mean skin tone biases predictions toward the majority of
+the training distribution.
+
+We instead treat colorization as \textbf{classification}. The $(a,b)$ plane is quantized
+into bins, and the network predicts a probability distribution over bins for each pixel.
+This represents multimodal colour uncertainty explicitly (``probably brown, possibly
+blonde, almost certainly not blue'') rather than averaging it away.
+
+\section{Methodology}
+\subsection{Colour quantization}
+The $ab$ plane is discretized on a regular grid of step $10$ over $[-110,110]$, keeping the
+$Q\!\approx\!529$ in-gamut bins. Each pixel's ground-truth colour is converted to a soft
+target over these bins by \textbf{soft-encoding}: we find its $5$ nearest bins and weight
+them with a Gaussian kernel ($\sigma=5$), normalised to sum to one. Soft targets train more
+smoothly than one-hot labels.
+
+\subsection{Network architecture}
+Both teacher and student are \textbf{U-Nets} with an ImageNet-pretrained encoder and a
+randomly-initialised decoder ending in a $Q$-channel classification head. The encoder is
+\emph{fine-tuned} (transfer learning): ImageNet features already encode edges, textures and
+object parts, which accelerates learning of \emph{what} to colour. The teacher uses a
+\textbf{ResNet-34} encoder; the student uses a lightweight \textbf{MobileNetV2} encoder. The
+single-channel $L$ input is replicated to three channels so any RGB-pretrained encoder
+applies unchanged.
+
+\subsection{Training objective}
+The network output $\widehat{Z}$ is compared to the soft target $Z$ with a
+\textbf{class-rebalanced multinomial cross-entropy}:
+\begin{equation}
+\mathcal{L}_{cl}(\widehat{Z},Z)=-\sum_{h,w} v(Z_{h,w})\sum_q Z_{h,w,q}\,\log \widehat{Z}_{h,w,q},
+\qquad v(Z_{h,w})=w_{q^\star},\;\; q^\star=\arg\max_q Z_{h,w,q}.
+\end{equation}
+The per-pixel weight $v(\cdot)$ up-weights rare colours. The rebalancing vector $w\in
+\mathbb{R}^Q$ is obtained from the empirical colour frequency $p$ over the training set,
+mixed with a uniform distribution ($\lambda=\tfrac12$) and inverted:
+\begin{equation}
+w \propto \big((1-\lambda)\,p + \tfrac{\lambda}{Q}\big)^{-1}, \qquad \mathbb{E}_p[w]=1 .
+\end{equation}
+This is the key to vivid output and, for faces, a deliberate \textbf{fairness} measure: it
+prevents the model from collapsing toward the dominant skin tone.
+
+\subsection{Decoding: the annealed mean}
+To turn the predicted distribution into a single colour we use the \textbf{annealed mean}.
+Taking the distribution mode is vivid but spatially blotchy; taking its mean is smooth but
+desaturated. Interpolating between them via a temperature $T$,
+\begin{equation}
+\mathcal{H}(Z_{h,w})=\mathbb{E}\big[f_T(Z_{h,w})\big],\qquad
+f_T(z)=\frac{\exp(\log z / T)}{\sum_q \exp(\log z_q / T)},
+\end{equation}
+with $T=0.38$, recovers the vibrancy of the mode while keeping the spatial coherence of the
+mean. Because colour is low-frequency, we decode $(a,b)$ at a low resolution ($64\times64$,
+the resolution at which the loss is supervised) and bilinearly upsample it, then recombine
+with the full-resolution $L$. This step is essential for the compact student: decoding at
+the model's unsupervised full resolution produced high-frequency streak and colour-bleed
+artifacts, which decoding-then-upsampling eliminates.
+
+\section{The teacher model}
+\subsection{Data}
+We train on \textbf{FFHQ} (Flickr-Faces-HQ), $70{,}000$ aligned face images, deliberately
+diverse in age, ethnicity and lighting --- essential for unbiased skin-tone rendering. We
+use the $256\times256$ release, holding out $500$ images for validation.
+
+\subsection{Specifications and hyperparameters}
+\begin{table}[H]
+\centering
+\caption{Teacher configuration.}
+\begin{tabular}{ll}
+\toprule
+Backbone & U-Net, ImageNet-pretrained ResNet-34 encoder \\
+Output head & $Q\approx529$ colour-bin classification \\
+Parameters & $24.5$\,M ($\sim$98\,MB, fp32) \\
+Input / colour-decode resolution & $256\times256$ / $64\times64$ \\
+Loss & class-rebalanced soft cross-entropy ($\lambda=0.5$, $\sigma=5$) \\
+Optimiser & Adam, lr $2\times10^{-4}$, mixed precision (fp16) \\
+Batch & 4 (gradient accumulation $\times4$ $\Rightarrow$ effective 16) \\
+Hardware & single NVIDIA RTX 3050 (6\,GB) \\
+Training time & $\sim$16\,h, 20 epochs \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Convergence}
+Validation loss reached its minimum at \textbf{epoch 6} and then drifted slightly upward
+while training loss kept falling --- classic mild overfitting. We therefore retain the
+best-validation checkpoint (epoch 6). This observation later explains why the distilled
+student is able to surpass the teacher.
+
+\section{Knowledge distillation}
+\subsection{Motivation}
+The teacher is accurate but heavy ($98$\,MB). Because we framed colorization as
+classification, each pixel carries a soft probability distribution --- exactly the signal
+required for classical \textbf{logit-based distillation}. We can therefore train a small
+student to imitate the teacher's per-pixel colour distributions.
+
+\subsection{Student and objective}
+The student is a U-Net with a \textbf{MobileNetV2} encoder ($6.7$\,M parameters). For each
+pixel, let $p_T$ and $p_S$ be the teacher and student distributions softened at temperature
+$T_{kd}=2$. The distillation loss is the temperature-scaled KL divergence, combined with the
+rebalanced cross-entropy against ground truth:
+\begin{equation}
+\mathcal{L}=\alpha\,T_{kd}^2\,\mathrm{KL}\!\left(p_T \,\Vert\, p_S\right)
+\;+\;(1-\alpha)\,\mathcal{L}_{cl}(\widehat{Z}_S,Z),
+\qquad \alpha=0.8 .
+\end{equation}
+The soft-target term ($80\%$) transfers the teacher's ``dark knowledge'' --- the relative
+plausibility of \emph{all} colours, not just the top choice --- while the hard term ($20\%$)
+keeps the student grounded in real colours. Training used Adam (lr $3\times10^{-4}$), the
+same data and augmentation, for $10$ epochs; the KL term fell from $\sim$0.4 to $\sim$0.15,
+indicating the student closely reproduces the teacher.
+
+\section{Experiments and results}
+\subsection{Quantitative comparison}
+We evaluate on $200$ held-out FFHQ validation faces. Predictions are compared to ground
+truth using PSNR and SSIM (pixel/structural fidelity) and LPIPS (learned perceptual
+similarity). We also report parameter count, weight size and single-image CPU latency.
+
+\begin{table}[H]
+\centering
+\caption{Teacher vs.\ distilled student on 200 validation faces. Arrows indicate the
+favourable direction. \textbf{Bold} = better.}
+\begin{tabular}{lcc}
+\toprule
+Metric & Teacher (ResNet-34) & Student (MobileNetV2) \\
+\midrule
+PSNR (dB) $\uparrow$ & 22.81 & \textbf{23.48} \\
+SSIM $\uparrow$ & 0.921 & \textbf{0.926} \\
+LPIPS $\downarrow$ & 0.127 & \textbf{0.120} \\
+\midrule
+Parameters & 24.5\,M & \textbf{6.7\,M} \\
+Weights, fp32 & 98.1\,MB & 27.1\,MB \\
+Weights, fp16 & --- & \textbf{13.6\,MB} \\
+CPU latency (ms/img) & \textbf{2498} & 2878 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The student is $3.6\times$ smaller in parameters and $7.2\times$ smaller in fp16 storage,
+yet \textbf{wins on all three quality metrics}. PSNR values are modest ($\sim$23\,dB) because
+many colours are genuinely unrecoverable; what matters is the close (here, slightly
+favourable) student-vs-teacher comparison.
+
+\subsection{Why the student beats the teacher}
+This counter-intuitive but well-known distillation outcome has two causes. (i) The combined
+soft+hard objective is a strong \emph{regulariser}, whereas the teacher had mildly overfit
+after epoch 6. (ii) The student is marginally more conservative in its colours; since the
+metrics reward closeness to ground truth, safe-but-plausible colours score better than
+bold-but-occasionally-wrong ones.
+
+\subsection{The latency caveat}
+Despite $3.6\times$ fewer parameters, the student is $\sim$15\% \emph{slower} on CPU. This is
+not an error: MobileNetV2's depthwise-separable convolutions are parameter- and FLOP-efficient
+but have low arithmetic intensity, so general-purpose CPUs execute them inefficiently. The
+student's advantage is therefore in \emph{memory and storage} (and on mobile NPUs/GPUs), not
+desktop-CPU wall-clock. Achieving CPU speed-ups would require INT8 execution or a slim
+standard-convolution student --- a clear direction for future work.
+
+\subsection{Qualitative comparison}
+Figure~\ref{fig:cmp} shows input, student, teacher and ground truth on five validation
+faces. The student and teacher outputs are nearly indistinguishable. The faces span several
+ethnicities, and skin tones are rendered naturally in every case --- the model does not
+collapse toward a single tone, validating the class-rebalancing strategy. As expected, truly
+ambiguous colours (clothing, background) may differ from ground truth, while predictable
+content (skin, hair, eyes) is reproduced faithfully.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\linewidth]{comparison.png}
+\caption{Left to right: grayscale input, student prediction, teacher prediction, ground
+truth. The compact student matches the much larger teacher across diverse subjects.}
+\label{fig:cmp}
+\end{figure}
+
+\section{Compression summary}
+\begin{table}[H]
+\centering
+\caption{Storage of the deployable student.}
+\begin{tabular}{lcc}
+\toprule
+Format & Size & Compression vs.\ teacher (98\,MB) \\
+\midrule
+Student fp32 & 27.1\,MB & $3.6\times$ \\
+Student fp16 & 13.6\,MB & $7.2\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+The fp16 student runs natively in PyTorch with no special runtime and colorizes a $256^2$
+image on CPU in a few seconds, making it suitable for offline, on-device use (e.g.\ a
+privacy-preserving photo-restoration tool).
+
+\section{Conclusion}
+We built a face colorizer using a Lab-space classification objective with class rebalancing
+and annealed-mean decoding, trained a ResNet-34 teacher on FFHQ, and distilled it into a
+$7.2\times$ smaller MobileNetV2 student. The student matches and slightly exceeds the teacher
+on PSNR, SSIM and LPIPS while handling diverse skin tones naturally. The main lesson beyond
+the quality result is nuance about efficiency: parameter and FLOP reductions do not
+automatically yield CPU speed-ups for depthwise architectures. Future work includes INT8
+deployment, a standard-convolution student for genuine CPU acceleration, and extending the
+pipeline to general (non-face) photographs and full image restoration.
+
+\begin{thebibliography}{9}
+\bibitem{zhang} R. Zhang, P. Isola, A. A. Efros. \emph{Colorful Image Colorization}. ECCV 2016. arXiv:1603.08511.
+\end{thebibliography}
+
+\end{document}

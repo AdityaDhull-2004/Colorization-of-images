@@ -1,0 +1,34 @@
+# virtual environment
+venv/
+.venv/
+
+# local-only large checkpoints (training checkpoints with optimizer state; too big for GitHub)
+checkpoints/
+
+# reference papers (kept locally, not redistributed)
+references/
+
+# datasets / training outputs / transfer artifacts
+data/
+runs/
+*.tar.gz
+
+# python
+__pycache__/
+*.pyc
+*.pyo
+
+# LaTeX build artifacts (keep report.pdf)
+report/*.aux
+report/*.log
+report/*.out
+report/*.toc
+report/*.fls
+report/*.fdb_latexmk
+report/*.synctex.gz
+
+# misc test outputs
+colorized*.png
+student_fix_*.png
+student_T05_*.png
+test_*.png

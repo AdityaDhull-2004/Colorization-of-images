@@ -1,0 +1,11 @@
+================= BENCHMARK (teacher vs student) =================
+metric               teacher     student
+PSNR dB (up)           22.81       23.48
+SSIM (up)              0.921       0.926
+LPIPS (down)           0.127       0.120
+params (M)              24.5         6.7
+weights MB              98.1        27.1
+CPU ms/img            2498.1      2877.7
+------------------------------------------------------------------
+student fp16: 13.6 MB
+compression vs teacher: 7.2x (fp16)
